@@ -247,6 +247,7 @@ textarea:focus-visible {
 
 .month-switcher .month-switcher-label {
   display: flex;
+  justify-content: center;
   width: auto;
   min-width: 0;
   flex: 1;
@@ -786,6 +787,7 @@ textarea:focus-visible {
 
 .movement-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -799,13 +801,14 @@ textarea:focus-visible {
 
 .movement-row {
   display: grid;
-  grid-template-columns: 43px 1fr auto;
-  align-items: center;
-  gap: 10px;
+  width: 100%;
+  grid-template-columns: 36px minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
   min-width: 0;
-  padding: 11px 12px;
+  padding: var(--pad) 10px;
   border: 0;
-  border-bottom: 1px solid #edf0f4;
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
   cursor: pointer;
   text-align: left;
@@ -821,63 +824,59 @@ textarea:focus-visible {
 
 .movement-icon {
   display: grid;
-  width: 43px;
-  height: 43px;
+  width: 36px;
+  height: 36px;
   place-items: center;
-  border-radius: 14px;
+  border-radius: 12px;
 }
 
-.movement-copy,
-.movement-amount {
+.movement-copy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
   min-width: 0;
-  gap: 4px;
-}
-
-.movement-copy strong {
-  overflow: hidden;
-  font-size: calc(0.8125rem * var(--scale, 1));
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.movement-copy small,
-.movement-amount small {
-  color: var(--muted);
-  font-size: calc(0.8125rem * var(--scale, 1));
-  font-style: normal;
-}
-
-.movement-copy em {
-  margin-left: 7px;
-  padding: 2px 5px;
-  border-radius: 5px;
-  background: #fff3de;
-  color: #a96a18;
-  font-size: calc(0.8125rem * var(--scale, 1));
-  font-style: normal;
-  font-weight: 750;
-  text-transform: uppercase;
-}
-
-.movement-copy .movement-forecast-detail {
-  overflow: hidden;
-  color: var(--primary);
-  font-size: calc(0.8125rem * var(--scale, 1));
   line-height: 1.3;
-  text-overflow: ellipsis;
+}
+.movement-title, .movement-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+.movement-title > strong:first-child {
+  flex: 1 1 7em;
+  font-size: calc(.925rem * var(--scale, 1));
+  overflow-wrap: anywhere;
+}
+.movement-copy small {
+  color: var(--muted);
+  font-size: calc(.8125rem * var(--scale, 1));
+  overflow-wrap: anywhere;
+}
+.app-shell .movement-meta em, .movement-meta time {
   white-space: nowrap;
 }
-
+.movement-meta time { margin-left: auto; }
+.movement-meta em {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: calc(.75rem * var(--scale, 1));
+  font-style: normal;
+  font-weight: 650;
+}
+.movement-meta em[data-kind=planned] {
+  color: var(--warning);
+  background: var(--canvas);
+}
+.movement-copy .movement-forecast-detail { color: var(--ink-soft); }
 .movement-amount {
-  justify-items: end;
+  margin-left: auto;
   text-align: right;
+  font-size: calc(1rem * var(--scale, 1));
+  overflow-wrap: anywhere;
 }
-
-.movement-amount strong {
-  font-size: calc(0.8125rem * var(--scale, 1));
-}
-
 .movement-amount.income { color: var(--income); }
 .movement-amount.expense { color: var(--expense); }
 .movement-amount.saving { color: var(--saving); }
@@ -968,8 +967,8 @@ textarea:focus-visible {
 
 .filter-scroll {
   display: flex;
-  gap: 7px;
-  overflow-x: auto;
+  gap: 4px;
+  flex-wrap: wrap;
   padding-bottom: 2px;
   scrollbar-width: none;
 }
@@ -989,9 +988,9 @@ textarea:focus-visible {
 }
 
 .filter-scroll button {
-  flex: 0 0 auto;
-  min-height: 35px;
-  padding: 0 13px;
+  flex: 1 0 auto;
+  min-height: 44px;
+  padding: 0 4px;
   border: 1px solid var(--line);
   background: var(--surface);
 }
@@ -1322,18 +1321,22 @@ textarea:focus-visible {
 
 .average-comparison-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
-
 .average-comparison-grid > span {
   display: grid;
-  min-width: 0;
-  align-content: start;
-  gap: 4px;
-  padding: 9px 7px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .8fr);
+  align-items: center;
+  gap: 4px 8px;
+  padding: 10px 12px;
   border-radius: 11px;
   background: var(--surface);
+}
+.average-comparison-grid :is(em, b) { grid-column: 1; }
+.average-comparison-grid .text-button {
+  grid-column: 2;
+  grid-row: 2 / span 2;
+  justify-self: end;
 }
 
 .average-comparison-grid small,
@@ -1345,10 +1348,8 @@ textarea:focus-visible {
 }
 
 .average-comparison-grid strong {
-  overflow: hidden;
-  font-size: calc(0.8125rem * var(--scale, 1));
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-align: right;
+  font-size: calc(.95rem * var(--scale, 1));
 }
 
 .average-comparison-grid em {
@@ -3250,13 +3251,10 @@ button:disabled {
 .row-line>div,.picked>.movement-row{min-width:0;flex:1;touch-action:pan-y}
 .picked input{width:22px;height:22px;accent-color:var(--primary)}
 .row-action{border-bottom:1px solid var(--line)}
-.app-shell .movement-row{padding-block:var(--pad);min-width:0;gap:7px;flex-wrap:wrap}
-.app-shell .movement-copy{min-width:85px;overflow-wrap:anywhere}
-.app-shell .movement-copy :is(strong,small){white-space:normal;overflow-wrap:anywhere}
-.app-shell .movement-copy em{display:inline-block;font-size:.75rem;color:var(--primary);background:var(--primary-soft)}
-.app-shell .movement-copy em[data-kind=planned]{color:var(--warning);background:var(--canvas)}
-.app-shell .movement-amount{margin-left:auto;max-width:100%;overflow-wrap:anywhere}
-.app-shell .movement-amount strong{font-size:calc(1rem * var(--scale,1))}
+.row-line { gap: 0; }
+.row-line .movement-row { padding-right: 0; }
+.row-line > button { flex: 0 0 44px; padding: 0; }
+.row-action:last-child { border-bottom: none; }
 .app-shell .hero-amount{font-size:clamp(1.7rem,8vw,2.25rem)}
 .app-shell :is(.hero-breakdown,.projection-breakdown,.planning-stat-grid,.metric-grid){grid-template-columns:repeat(auto-fit,minmax(min(100%,108px),1fr))}
 .app-shell :is(.hero-breakdown,.projection-breakdown,.metric-card,.planning-stat-grid,.section-heading,.summary-lines,.widget-option,.money-input,.section-card,.field,.sheet) *{min-width:0;overflow-wrap:anywhere}
@@ -3277,5 +3275,60 @@ button:disabled {
 .app-shell[data-motion=false] *{animation:none!important;transition:none!important}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 @media(max-width:520px){.topbar .current-month-button span,.topbar .brand-button small{display:none}.topbar .current-month-button{padding:0;width:44px;justify-content:center}.brand-button{gap:5px}.brand-button strong{font-size:1rem}}
-@media(max-width:370px){.topbar .brand-button span{display:none}.app-shell .movement-row{display:flex}.app-shell .movement-amount{width:100%;text-align:right}.app-shell .sheet{padding-inline:12px}.app-shell .screen{padding-inline:10px}}
+@media(max-width:370px){
+  .topbar .brand-button span, .app-shell .movement-icon { display:none }
+  .app-shell .movement-row { grid-template-columns:minmax(0,1fr) }
+  .app-shell .sheet { padding-inline:12px }
+  .app-shell .screen { padding-inline:10px }
+}
 @media(max-height:550px){.sticky-filters,.view-stack>.month-switcher-shell,.save-strip{position:static}}
+
+.topbar-actions .avatar-button { margin-left: 6px; }
+.app-shell[data-dark=true] :is(.real-saving-card, .average-comparison-card, .saving-insight-empty,
+  .forecast-analysis-row, .saving-signal-row, .movement-grouping > div, .planning-chart,
+  .purchase-simulator, .plan-month.lowest .plan-month-content, .opening-balance,
+  .plan-flow-grid > span, .chart-result, .snapshot-note, .forecast-lock-note, .sheet-heading > button) {
+  background: var(--canvas);
+  border-color: var(--line);
+  color: var(--ink);
+}
+.app-shell[data-dark=true] :is(.app-logo, .avatar-button) {
+  background: var(--primary-soft);
+  border-color: var(--line);
+  color: var(--primary);
+}
+.app-shell[data-dark=true] .current-month-button { border-color: var(--line); }
+.app-shell[data-dark=true] .group-head { background: transparent; }
+.app-shell[data-dark=true] .planning-stat-grid b { color: var(--ink); }
+.app-shell[data-dark=true] :is(.spendable-card > p, .spendable-card > small, .planning-series > small,
+  .budget-item small, .closing-review p, .closing-review > small, .backup-preview p, .recurrence-panel small) {
+  color: var(--muted);
+}
+.app-shell .average-comparison-grid strong { overflow-wrap: anywhere; }
+.app-shell .average-comparison-grid .text-button { text-align: right; padding-inline: 0; }
+.app-shell .movement-meta em { flex-shrink: 0; }
+.app-shell[data-dark=true] .nav-button:not(.active) { color: var(--muted); }
+.app-shell[data-dark=true] .search-box input::placeholder { color: var(--muted); opacity: 1; }
+@media(max-width:520px) {
+  .app-shell:not([data-size=normal]) .movement-icon { display:none }
+  .app-shell:not([data-size=normal]) .movement-row { grid-template-columns: minmax(0,1fr) }
+  .app-shell:not([data-size=normal]) .filter-scroll button { flex-basis: 27% }
+  .app-shell:not([data-size=normal]) .sticky-filters { position: static }
+  .app-shell:not([data-size=normal]) .sticky-filters .month-switcher-shell {
+    position: sticky; top: var(--bar);
+  }
+  .app-shell .average-comparison-card { padding: 10px; }
+}
+@media(max-width:360px) {
+  .app-shell .filter-scroll button { flex-basis: 27%; }
+}
+@media(max-width:440px) {
+  .app-shell[data-size=xl] .average-comparison-grid > span { grid-template-columns: minmax(0,1fr); }
+  .app-shell[data-size=xl] .average-comparison-grid strong { text-align: left; }
+  .app-shell[data-size=xl] .average-comparison-grid .text-button { grid-area: auto; justify-self: start; }
+}
+@media(max-width:360px) {
+  .average-comparison-grid > span { grid-template-columns: minmax(0,1fr); }
+  .average-comparison-grid strong { text-align: left; }
+  .average-comparison-grid .text-button { grid-area: auto; justify-self: start; }
+}

@@ -1147,12 +1147,18 @@ function MovementRow({ movement, movements, categories, onClick }: { movement: M
     <button className="movement-row" onClick={onClick}>
       <span className="movement-icon" style={{ color: category?.color, backgroundColor: `${category?.color ?? "#8190a5"}18` }}><CategoryIcon category={category} /></span>
       <span className="movement-copy">
-        <strong>{movement.concept}</strong>
-        <small>{category?.name ?? "Sin categoría"}<em data-kind={usage?"planned":movement.kind}>{usage?usage.remainingCents===0?"✓ Completada":usage.appliedCents?"◐ Parcial":"◷ Pendiente":movement.kind==="expense"?"✓ Pagado":movement.kind==="income"?"✓ Recibido":"✓ Apartado"}</em></small>
-        {usage && usage.appliedCents > 0 && <small className="movement-forecast-detail">{appliedLabel} {formatMoney(usage.appliedCents)} · {usage.overrunCents > 0 ? `superada en ${formatMoney(usage.overrunCents)}` : `quedan ${formatMoney(usage.remainingCents)}`}</small>}
+        <span className="movement-title">
+          <strong>{movement.concept}</strong>
+          <strong className={`movement-amount ${movement.kind}`}>{displayAmount}</strong>
+        </span>
+        <small className="movement-meta">
+          <span>{category?.name ?? "Sin categoría"}</span>
+          <em data-kind={usage?"planned":movement.kind}>{usage?usage.remainingCents===0?"✓ Completada":usage.appliedCents?"◐ Parcial":"◷ Pendiente":movement.kind==="expense"?"✓ Pagado":movement.kind==="income"?"✓ Recibido":"✓ Apartado"}</em>
+          <time dateTime={movement.date}>{dayLabel(movement.date)}</time>
+        </small>
+        {usage && usage.appliedCents > 0 && <small className="movement-forecast-detail">Previsto {formatMoney(movement.amountCents)} · {appliedLabel.toLowerCase()} {formatMoney(usage.appliedCents)}{usage.overrunCents > 0 && ` · exceso de ${formatMoney(usage.overrunCents)}`}</small>}
         {linkedForecast && <small className="movement-forecast-detail">{relationshipLabel} «{linkedForecast.concept}»</small>}
       </span>
-      <span className={`movement-amount ${movement.kind}`}><strong>{displayAmount}</strong><small>{usage ? `Pendiente de ${formatMoney(movement.amountCents)}` : dayLabel(movement.date)}</small></span>
     </button>
   );
 }
@@ -1297,7 +1303,7 @@ function SavingsInsights({ analysis, month, onInspect }: { analysis: SavingsAnal
                     ? "Igual que la media"
                     : `${formatMoney(Math.abs(average.differenceCents))} ${average.differenceCents > 0 ? "más" : "menos"}${average.differencePercent === null ? "" : ` (${Math.abs(Math.round(average.differencePercent))}%)`}`}</em>
                 {average.observedMonths > 0 && average.observedMonths < average.months && <b>Con {average.observedMonths} mes{average.observedMonths === 1 ? "" : "es"} disponible{average.observedMonths === 1 ? "" : "s"}</b>}
-                <button className="text-button" onClick={() => onInspect({ title: `Gastos de los últimos ${average.months} meses`, fromMonth: moveMonth(month, -average.months), toMonth: moveMonth(month, -1), kind: "expense", onlyConfirmed: true })}>Ver gastos</button>
+                <button className="text-button" aria-label={`Ver gastos de los últimos ${average.months} meses`} onClick={() => onInspect({ title: `Gastos de los últimos ${average.months} meses`, fromMonth: moveMonth(month, -average.months), toMonth: moveMonth(month, -1), kind: "expense", onlyConfirmed: true })}>Ver gastos</button>
               </span>
             ))}
           </div>
