@@ -101,8 +101,8 @@ export async function disconnectCloud() {
 async function sendAction(action: CloudAction, payload: unknown, userId: string) {
   const client = requireClient();
   if (action === "saveMovement") {
-    const movement = payload as Movement;
-    const { error } = await client.from("movements").upsert({
+    const rows = Array.isArray(payload) ? payload as Movement[] : [payload as Movement];
+    const { error } = await client.from("movements").upsert(rows.map(movement => ({
       id: movement.id,
       user_id: userId,
       concept: movement.concept,
@@ -118,13 +118,14 @@ async function sendAction(action: CloudAction, payload: unknown, userId: string)
       notes: movement.notes ?? "",
       created_at: movement.createdAt,
       updated_at: movement.updatedAt,
-    });
+    })));
     if (error) throw error;
     return;
   }
 
   if (action === "deleteMovement") {
-    const { error } = await client.from("movements").delete().eq("id", (payload as { id: string }).id);
+    const ids = (Array.isArray(payload) ? payload : [payload]).map(m => m.id);
+    const { error } = await client.from("movements").delete().eq("user_id", userId).in("id", ids);
     if (error) throw error;
     return;
   }
@@ -183,10 +184,21 @@ export async function flushCloudActions(session?: Session | null) {
   const run = flushChain.catch(() => undefined).then(async () => {
     if (scope !== `user-${activeSession.user.id}` || activeStorageScope() !== scope) throw new Error("La sesión ha cambiado; no se enviaron datos de otra cuenta.");
     const actions = await listCloudActions(scope);
-    for (const item of actions) {
+    for (let i = 0; i < actions.length;) {
+      const first = actions[i++];
+      const batch = [first];
+      if (first.action === "saveMovement" || first.action === "deleteMovement") {
+        const ids = new Set([(first.payload as Movement).id]);
+        while (i < actions.length && batch.length < 50 && actions[i].action === first.action) {
+          const next = actions[i].payload as Movement;
+          if (ids.has(next.id) || next.status !== (first.payload as Movement).status) break;
+          ids.add(next.id);
+          batch.push(actions[i++]);
+        }
+      }
       if (activeStorageScope() !== scope) throw new Error("La sesión ha cambiado. Los cambios siguen pendientes en su cuenta.");
-      await sendAction(item.action, item.payload, activeSession.user.id);
-      await removeCloudAction(item.id, scope);
+      await sendAction(first.action, batch.length === 1 ? first.payload : batch.map(item => item.payload), activeSession.user.id);
+      await Promise.all(batch.map(item => removeCloudAction(item.id, scope)));
     }
   });
   flushChain = run;

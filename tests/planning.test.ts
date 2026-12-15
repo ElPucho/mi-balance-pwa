@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import {calculateEntry,selectedChanges} from "../app/lib/entry.ts";
+import {indexSnapshot,forecastUsage,movementsForMonth} from "../app/lib/finance.ts";
 import test from "node:test";
 import { applyConceptBulkChanges, categoryBudgetForMonth, generateRecurring, insightMovements, occurrenceId, previewConceptBulkChanges, seriesAmountForMonth, seriesForMovement, spendableForMonth, updateFutureSeries } from "../app/lib/planning.ts";
 import { dataChanges, exportBackup, exportCsv, importBackup, undoData, type UndoRecord } from "../app/lib/backups.ts";
@@ -197,4 +199,25 @@ test("copias: conservan revisiones de importe por mes y rechazan revisiones inv�
   const state = data(); const s = series({ amountRevisions: [{ fromMonth: "2026-10", amountCents: 12345 }] }); state.settings.recurringSeries = [s];
   assert.deepEqual(importBackup(exportBackup(state, now)), state);
   for (const amountRevisions of [[{ fromMonth: "2026-13", amountCents: 123 }], [{ fromMonth: "2026-10", amountCents: 0 }], [{ fromMonth: "2026-10", amountCents: 123 }, { fromMonth: "2026-10", amountCents: 456 }]]) assert.throws(() => importBackup(exportBackup({ ...state, settings: { ...state.settings, recurringSeries: [{ ...s, amountRevisions }] } }, now)), /no es válida/);
+});
+test("calculadora en céntimos y expresiones incompletas",()=>{
+ assert.equal(calculateEntry("12,50 + 8.30 - 2"),1880);
+ assert.equal(calculateEntry("1.234,56 + 0,01"),123457);
+ assert.equal(calculateEntry("2 + "),0);
+ assert.equal(calculateEntry("2 + texto"),0);
+});
+test("el índice mensual conserva el descuento y no altera los originales",()=>{
+ const f=movement();const rows=[f,movement({status:"confirmed",forecastId:f.id,amountCents:300}),movement({date:"2026-11-03"})];
+ const usage=forecastUsage(rows,f);indexSnapshot(rows);
+ assert.deepEqual(forecastUsage(rows,f),usage);movementsForMonth(rows,"2026-10").pop();
+ assert.equal(movementsForMonth(rows,"2026-10").length,2);
+});
+test("selección: copia a febrero sin enlaces, protege cierres y no regenera eliminados",()=>{
+ const f=movement({date:"2026-10-31"}),g=movement();const state=data([f,g]);
+ state.settings.recurringSeries=[series({seedId:f.id})];
+ const batch=selectedChanges(state,[f.id,g.id],"copy","2027-02",0,now);
+ assert.equal(batch.movements[2].date,"2027-02-28");assert.equal(batch.movements.length,4);
+ assert.equal(selectedChanges(state,[g.id],"amount","",456,now).movements[1].amountCents,456);
+ assert.deepEqual(selectedChanges(state,[f.id],"delete","",0,now).settings.recurringSeries![0].skipMonths,["2026-10"]);
+ state.closings=[close("2026-10")];assert.throws(()=>selectedChanges(state,[g.id],"delete","",0,now));
 });

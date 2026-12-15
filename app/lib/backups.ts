@@ -8,11 +8,13 @@ const equal = (a: unknown, b: unknown) => canonical(a) === canonical(b);
 function comparable(value: unknown) { return canonical(value, true); }
 
 export function dataChanges(before: AppData, after: AppData): DataChange[] {
+  const oldRows = new Map(before.movements.map(m => [m.id,m]));
+  const newIds = new Set(after.movements.map(m => m.id));
   const changes: DataChange[] = [];
   for (const item of before.closings) if (!after.closings.some((m) => m.id === item.id)) changes.push({ action: "deleteClosing", payload: { id: item.id } });
-  const upserts = after.movements.filter((m) => !equal(m, before.movements.find((item) => item.id === m.id))).sort((a, b) => (a.status === "planned" ? 0 : 1) - (b.status === "planned" ? 0 : 1));
+  const upserts = after.movements.filter((m) => !equal(m, oldRows.get(m.id))).sort((a, b) => (a.status === "planned" ? 0 : 1) - (b.status === "planned" ? 0 : 1));
   for (const item of upserts) changes.push({ action: "saveMovement", payload: item });
-  for (const item of before.movements) if (!after.movements.some((m) => m.id === item.id)) changes.push({ action: "deleteMovement", payload: { id: item.id } });
+  for (const item of before.movements) if (!newIds.has(item.id)) changes.push({ action: "deleteMovement", payload: { id: item.id } });
   for (const item of after.closings) if (!equal(item, before.closings.find((m) => m.id === item.id))) changes.push({ action: "saveClosing", payload: item });
   if (!equal(before.settings, after.settings)) changes.push({ action: "saveSettings", payload: after.settings });
   return changes;

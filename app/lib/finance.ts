@@ -150,8 +150,27 @@ export function dayLabel(date: string) {
   return new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" }).format(new Date(`${date}T12:00:00`));
 }
 
+// Only cache immutable snapshots from the UI; working arrays used by close/reopen stay live.
+function indexRows(rows: Movement[]) {
+  const months = new Map<string, Movement[]>(), applied = new Map<string, number>();
+  for (const row of rows) {
+    const month = row.date.slice(0,7);
+    if (!months.has(month)) months.set(month, []);
+    months.get(month)!.push(row);
+    if (row.status === "confirmed" && row.forecastId) {
+      const key = row.forecastId + row.kind + month;
+      applied.set(key, (applied.get(key) ?? 0) + row.amountCents);
+    }
+  }
+  return {months, applied};
+}
+const indexes = new WeakMap<Movement[], ReturnType<typeof indexRows>>();
+export function indexSnapshot(rows: Movement[]) {
+  indexes.set(rows, indexRows(rows));
+}
 export function movementsForMonth(movements: Movement[], key: string) {
-  return movements.filter((movement) => movement.date.startsWith(key));
+  const index = indexes.get(movements);
+  return index ? [...(index.months.get(key) ?? [])] : movements.filter(m => m.date.startsWith(key));
 }
 
 export function snapshotForMonth(movements: Movement[], key: string): MonthlySnapshot {
@@ -198,7 +217,8 @@ export function plannedForMonth(movements: Movement[], key: string) {
 
 export function forecastUsage(movements: Movement[], forecast: Movement): ForecastUsage {
   const forecastMonth = forecast.date.slice(0, 7);
-  const appliedCents = movements
+  const index = indexes.get(movements);
+  const appliedCents = index ? index.applied.get(forecast.id + forecast.kind + forecastMonth) ?? 0 : movements
     .filter(
       (movement) =>
         movement.forecastId === forecast.id &&

@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
 import { ChevronRight, Download, Plus, RotateCcw, Star, Trash2, X } from "lucide-react";
-import { formatAmount, formatMoney, forecastUsage, monthKey, monthLabel, savingsAnalysis } from "../lib/finance";
+import { formatAmount, forecastUsage, monthKey, monthLabel, savingsAnalysis } from "../lib/finance";
+import {useMoney} from "./Experience";
 import { categoryBudgetForMonth, spendableForMonth, seriesAmountForMonth, seriesForMovement, type InsightQuery } from "../lib/planning";
 import { exportBackup, exportCsv, importBackup, type UndoRecord } from "../lib/backups";
 import { parseAmount } from "../lib/finance";
@@ -11,6 +12,7 @@ export function MoneyField({ value, onChange, label }: { value: string; onChange
   return <label className="field"><span>{label}</span><div className="money-input"><input inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} onBlur={() => { if (value.trim()) onChange(formatAmount(parseAmount(value))); }} /><b>€</b></div></label>;
 }
 export function SpendableCard({ data, month, today }: { data: AppData; month: string; today: string }) {
+ const formatMoney=useMoney();
   const item = spendableForMonth(data, month, today);
   return <section className="section-card spendable-card">
     <span className="eyebrow">Sin contar ingresos aún no recibidos</span><h2>¿Cuánto puedo gastar todavía?</h2>
@@ -21,11 +23,13 @@ export function SpendableCard({ data, month, today }: { data: AppData; month: st
   </section>;
 }
 export function QuickEntries({ settings, onSelect }: { settings: AppSettings; onSelect: (t: QuickTemplate) => void }) {
+ const formatMoney=useMoney();
   return <section className="section-card"><span className="eyebrow">Registro rápido</span><h2>Tus favoritos</h2><p className="planning-help">Se rellenan los campos para que revises y guardes; no se añade un gasto al pulsarlos.</p>
     {settings.favorites?.length ? <div className="quick-entry-list">{settings.favorites.map((t) => <button className="secondary-button" type="button" key={t.id} onClick={() => onSelect(t)}><Star size={15} /><span>{t.concept}<small>{formatMoney(t.amountCents)}</small></span></button>)}</div> : <p className="planning-help">Guarda un favorito desde el formulario de un movimiento.</p>}
   </section>;
 }
 export function BudgetCards({ data, month, onInspect }: { data: AppData; month: string; onInspect?: (q: InsightQuery) => void }) {
+ const formatMoney=useMoney();
   const budgets = (data.settings.categoryBudgets ?? []).filter((b) => b.startMonth <= month);
   if (!budgets.length) return null;
   return <section className="section-card"><span className="eyebrow">Real + pendiente, sin duplicados</span><h2>Presupuestos por categoría</h2><div className="budget-list">
@@ -40,6 +44,7 @@ export function BudgetCards({ data, month, onInspect }: { data: AppData; month: 
 }
 
 export function PlanningSettings({ data, onSave, onApply }: { data: AppData; onSave: (settings: AppSettings) => void; onApply: (data: AppData, label: string) => Promise<void> }) {
+ const formatMoney=useMoney();
   const [categoryId, setCategoryId] = useState(data.categories.find((c) => c.kind === "expense")?.id ?? "");
   const [amount, setAmount] = useState("");
   const [rollover, setRollover] = useState(false);
@@ -96,6 +101,7 @@ export function BackupSettings({ data, undo, onUndo, onRestore }: { data: AppDat
   </section>;
 }
 export function ClosingReview({ data, month }: { data: AppData; month: string }) {
+ const formatMoney=useMoney();
   const analysis = savingsAnalysis(data.movements, data.categories, month);
   const excess = analysis.forecastComparisons.filter((f) => f.varianceCents > 0);
   return <section className="closing-review"><span className="eyebrow">Balance del mes</span><h3>Qué ha cambiado frente al plan</h3><p>Ahorro real: {analysis.actualSavings.ratePercent === null ? "sin ingresos registrados" : `${Math.round(analysis.actualSavings.ratePercent)}% (${formatMoney(analysis.actualSavings.savedCents)})`}. Ingresos reales menos gastos reales; el dinero apartado no se vuelve a restar.</p>

@@ -46,21 +46,22 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Line,
-  LineChart,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, lazy, Suspense, type ReactNode } from "react";
+import { Appearance, Experience, defaultOptions, readOptions, RowActions, Tools, useGestures, useMoney, useSheetFocus } from "./Experience";
+import {Component} from "react";
+import { spendableForMonth } from "../lib/planning";
+import { calculateEntry, selectedChanges } from "../lib/entry";
+import { activeStorageScope } from "../lib/storage";
+const Graphic = lazy(()=>import("./DeferredChart"));
+class ChartBoundary extends Component<{children:ReactNode}> {
+  state={failed:false};
+  static getDerivedStateFromError(){return {failed:true}}
+  render(){return this.state.failed ? <p role="status">Gráfico no disponible. Vuelve a abrir la app con conexión.</p> : this.props.children}
+}
+function Chart(props:React.ComponentProps<typeof Graphic>){
+ const {prefs}=useContext(Experience);
+ return prefs.privacy ? <small>Gráfico oculto</small> : <ChartBoundary><Suspense fallback={<p role="status">Cargando gráfico…</p>}><Graphic {...props}/></Suspense></ChartBoundary>
+}
 import {
   annualCumulativeProjectionSeries,
   annualProjectionSeries,
@@ -74,7 +75,7 @@ import {
   forecastUsage,
   fundingPlans,
   formatAmount,
-  formatMoney,
+  indexSnapshot,
   monthKey,
   monthLabel,
   moveMonth,
@@ -183,8 +184,23 @@ function AppLogo() {
 
 export default function FinanceApp() {
   const [data, setData] = useState<AppData>(emptyData);
+  const [prefs,setPrefs]=useState(defaultOptions);
+  const [systemDark,setSystemDark]=useState(false);
+  const [formKey,newForm]=useState(0);
+  const [copyMode,setCopyMode]=useState(false);
+  const background=useRef(0);
+  function change(patch:Partial<typeof prefs>){
+    const next={...prefs,...patch};setPrefs(next);
+    try{localStorage.setItem("balance-ui-1",JSON.stringify(next))}catch{setToast("Ajustes solo para esta sesión")}
+  }
+  useEffect(()=>{
+    const scheme=matchMedia("(prefers-color-scheme: dark)");
+    const update=()=>setSystemDark(scheme.matches);
+    const frame=requestAnimationFrame(update);scheme.addEventListener("change",update);
+    return ()=>{cancelAnimationFrame(frame);scheme.removeEventListener("change",update)}
+  },[]);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<Tab>("home");
+  const [tab, setTab] = useState<Tab>(()=>prefs.start);
   const [selectedMonth, setSelectedMonth] = useState(() => monthKey(new Date()));
   const [editingMovement, setEditingMovement] = useState<Movement | null | undefined>(undefined);
   const [closeOpen, setCloseOpen] = useState(false);
@@ -198,8 +214,12 @@ export default function FinanceApp() {
   const mutationLock = useRef(false);
   const deferredSync = useRef<{ email?: string } | undefined>(undefined);
 
+  useSheetFocus(editingMovement!==undefined||closeOpen||!!insight);
+  useEffect(()=>{window.scrollTo(0,0)},[tab]);
+
   const refresh = useCallback(async () => {
     const next = await ensureRecurringData(await loadAppData(), monthKey(new Date()));
+    indexSnapshot(next.movements);
     setData(next);
     setUndo(await getMetaValue<UndoRecord>("last-undo"));
   }, []);
@@ -207,6 +227,7 @@ export default function FinanceApp() {
   const syncNow = useCallback(async function synchronize(email?: string) {
     if (mutationLock.current) { deferredSync.current = { email }; return false; }
     mutationLock.current = true;
+    background.current++;
     setLoading(true);
     setCloud({ mode: "syncing", email });
     let storageReady = false;
@@ -218,6 +239,7 @@ export default function FinanceApp() {
       setSignedIn(true);
       const next = await ensureRecurringData(await synchronizeCloud(), monthKey(new Date()));
       await flushCloudActions(session);
+      indexSnapshot(next.movements);
       setData(next);
       setUndo(await getMetaValue<UndoRecord>("last-undo"));
       setCloud({ mode: "synced", email });
@@ -235,14 +257,20 @@ export default function FinanceApp() {
       if (!deferredSync.current) setLoading(false);
       if (deferredSync.current) { const pending = deferredSync.current; deferredSync.current = undefined; void synchronize(pending.email); }
     }
-  }, []);
+  }, [setLoading,setCloud,setSignedIn,setData,setUndo]);
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => setMounted(true));
+    const frame = window.requestAnimationFrame(() => {
+      const options=readOptions();
+      setPrefs(options);
+      setTab(options.start);
+      setMounted(true);
+    });
     const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
     if ("serviceWorker" in navigator) navigator.serviceWorker.register(`${basePath}/sw.js`).catch(() => undefined);
     if (!cloudConfigured) {
       loadAppData().then((next) => ensureRecurringData(next, monthKey(new Date()))).then(async (next) => {
+        indexSnapshot(next.movements);
         setData(next);
         setUndo(await getMetaValue<UndoRecord>("last-undo"));
         setLoading(false);
@@ -281,7 +309,7 @@ export default function FinanceApp() {
       window.cancelAnimationFrame(frame);
       stopWatching();
     };
-  }, [syncNow, refresh]);
+  }, [syncNow, setData]);
 
   useEffect(() => {
     if (!toast) return;
@@ -307,8 +335,11 @@ export default function FinanceApp() {
       await commitAppData(before, { ...next, movements: [...next.movements, ...additions] }, label);
       await refresh();
       if (cloudConfigured && signedIn) {
-        try { await flushCloudActions(); setCloud((c) => ({ mode: "synced", email: c.email })); }
-        catch (e) { setCloud((c) => ({ mode: navigator.onLine ? "error" : "offline", email: c.email, message: cloudErrorMessage(e, "Guardado aquí · pendiente de sincronizar") })); }
+        const scope=activeStorageScope(),ticket=++background.current;
+        const valid=()=>ticket===background.current && activeStorageScope()===scope;
+        setCloud(c=>({...c,mode:navigator.onLine?"syncing":"offline"}));
+        void flushCloudActions().then(()=>{if(valid())setCloud(c=>({mode:"synced",email:c.email}))})
+          .catch(e=>{if(valid())setCloud(c=>({mode:navigator.onLine?"error":"offline",email:c.email,message:cloudErrorMessage(e,"Guardado aquí · pendiente de sincronizar")}))});
       }
     } finally { mutationLock.current = false; if (deferredSync.current) { const pending = deferredSync.current; deferredSync.current = undefined; void syncNow(pending.email); } }
   }
@@ -332,7 +363,7 @@ export default function FinanceApp() {
     setQuickTemplate(template); setEditingMovement(null);
   }
 
-  async function handleMovementSave(movement: Movement, scope: "one" | "future" = "one", repeatInterval = 0) {
+  async function handleMovementSave(movement: Movement, scope: "one" | "future" = "one", repeatInterval = 0, again = false) {
     if (data.closings.some((c) => movement.date.startsWith(c.month))) { notify("Reabre el mes de destino antes de modificarlo"); return; }
     let settings = data.settings;
     let upserts = [movement];
@@ -340,7 +371,7 @@ export default function FinanceApp() {
     if (repeatInterval > 0 && !seriesForMovement(settings, movement)) settings = { ...settings, updatedAt: new Date().toISOString(), recurringSeries: [...(settings.recurringSeries ?? []), { id: crypto.randomUUID(), seedId: movement.id, concept: movement.concept, amountCents: movement.amountCents, categoryId: movement.categoryId, kind: movement.kind, startDate: movement.date, intervalMonths: repeatInterval, skipMonths: [], active: true }] };
     const ids = new Set(upserts.map((m) => m.id));
     await applyUpdate({ ...data, settings, movements: [...data.movements.filter((m) => !ids.has(m.id)), ...upserts] }, scope === "future" ? "Editar serie futura" : "Guardar movimiento");
-    setEditingMovement(undefined);
+    if(again){setQuickTemplate(undefined);setEditingMovement(null);newForm(k=>k+1)}else setEditingMovement(undefined);
     notify(movement.createdAt === movement.updatedAt ? "Movimiento añadido" : "Movimiento actualizado");
   }
 
@@ -429,6 +460,7 @@ export default function FinanceApp() {
       notify("Reabre el mes antes de añadir movimientos");
       return;
     }
+    setCopyMode(false);
     setEditingMovement(null);
     setQuickTemplate(undefined);
   }
@@ -438,6 +470,7 @@ export default function FinanceApp() {
       notify("Reabre el mes antes de modificar sus movimientos");
       return;
     }
+    setCopyMode(false);
     setEditingMovement(movement);
   }
 
@@ -486,9 +519,10 @@ export default function FinanceApp() {
     setSelectedMonth(monthKey(new Date()));
     if (tab === "settings") setTab("home");
   }
+  const gestures=useGestures(prefs.gestures && tab!=="settings",selectedMonth,setSelectedMonth,()=>{if(cloudConfigured)void syncNow(cloud.email);else void refresh()});
 
   return (
-    <main className="app-shell">
+    <Experience.Provider value={{prefs,change}}><main className="app-shell" data-dark={prefs.theme==="dark"||prefs.theme==="system"&&systemDark} data-size={prefs.size} data-density={prefs.density} data-motion={prefs.motion} data-private={prefs.privacy}>
       <div className="phone-canvas">
         {cloudConfigured && !signedIn ? (
           loading ? <LoadingState /> : <AuthGate cloud={cloud} onPassword={handlePasswordAccess} onCodeRequest={handleCloudConnect} onCodeVerify={handleCloudVerify} />
@@ -503,6 +537,7 @@ export default function FinanceApp() {
             </span>
           </button>
           <div className="topbar-actions">
+            <Tools cloud={cloud} sync={()=>void syncNow(cloud.email)}/>
             <button className="current-month-button" type="button" onClick={goToCurrentMonth} aria-label="Volver al mes actual" aria-current={selectedMonth === monthKey(new Date()) ? "date" : undefined}><CalendarDays size={16} /><span>Mes actual</span></button>
             <button className="avatar-button" onClick={() => setTab("settings")} aria-label="Abrir ajustes">
               {(data.settings.displayName || "D").charAt(0).toUpperCase()}
@@ -510,7 +545,7 @@ export default function FinanceApp() {
           </div>
         </header>
 
-        <section className="screen" aria-live="polite">
+        <section className="screen" {...gestures}>
           {loading ? (
             <LoadingState />
           ) : tab === "home" ? (
@@ -531,8 +566,10 @@ export default function FinanceApp() {
             />
           ) : tab === "movements" ? (
             <MovementsView
+              apply={applyUpdate} onCopy={m=>{requestEditMovement(m);setCopyMode(true)}}
               data={data}
               month={selectedMonth}
+              key={selectedMonth}
               onMonthChange={setSelectedMonth}
               onAdd={requestAddMovement}
               onEdit={requestEditMovement}
@@ -540,7 +577,7 @@ export default function FinanceApp() {
           ) : tab === "analysis" ? (
             <AnalysisView data={data} month={selectedMonth} onMonthChange={setSelectedMonth} mounted={mounted} onInspect={setInsight} />
           ) : (
-            <SettingsView
+            <><Appearance/><SettingsView
               data={data}
               cloud={cloud}
               onSave={(s) => void handleSettingsSave(s).catch((e) => notify(cloudErrorMessage(e, "No se pudo guardar")))}
@@ -553,7 +590,7 @@ export default function FinanceApp() {
               onUndo={handleUndo}
               onRestore={handleRestore}
               onApply={applyUpdate}
-            />
+            /></>
           )}
         </section>
 
@@ -569,6 +606,7 @@ export default function FinanceApp() {
 
         {editingMovement !== undefined && (
           <MovementSheet
+            key={formKey} copyMode={copyMode && !!editingMovement}
             movement={editingMovement}
             categories={data.categories}
             movements={data.movements}
@@ -606,7 +644,7 @@ export default function FinanceApp() {
           </>
         )}
       </div>
-    </main>
+    </main></Experience.Provider>
   );
 }
 
@@ -763,7 +801,11 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
   onQuickEntry: (template: QuickTemplate) => void;
   onInspect: (query: InsightQuery) => void;
 }) {
-  const [openForecastMonth, setOpenForecastMonth] = useState<string | null>(null);
+  const formatMoney=useMoney();
+  const {prefs,change}=useContext(Experience);
+  const free=spendableForMonth(data,month,todayInput());
+  const openForecastMonth=prefs.folded.includes("forecasts-open")?month:null;
+  function setOpenForecastMonth(value:string|null){change({folded:[...prefs.folded.filter(x=>x!=="forecasts-open"),...(value?["forecasts-open"]:[])]})}
   const [customizing, setCustomizing] = useState(false);
   const [widgetDraft, setWidgetDraft] = useState<HomeWidgetId[]>(data.settings.homeWidgets ?? defaultHomeWidgets);
   const current = snapshotWithCarryover(data.movements, data.closings, month);
@@ -777,7 +819,7 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
   const forecastsOpen = openForecastMonth === month;
   const plans = fundingPlans(data.movements).filter((plan) => plan.target.status === "planned" || plan.remainingCents > 0);
   const monthCategories = categoryBreakdown(data.movements, data.categories, month);
-  const cumulative = annualCumulativeProjectionSeries(data.movements, data.closings, Number(month.slice(0, 4)));
+  const cumulative = useMemo(()=>data.settings.homeWidgets?.includes("annualChart") ? annualCumulativeProjectionSeries(data.movements,data.closings,Number(month.slice(0,4))) : [],[data,month]);
   const widgets = data.settings.homeWidgets ?? defaultHomeWidgets;
   const show = (widget: HomeWidgetId) => widgets.includes(widget);
 
@@ -787,12 +829,7 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
       : [...currentWidgets, widget]);
   }
 
-  return (
-    <div className="view-stack">
-      <MonthSwitcher month={month} onChange={onMonthChange} picker />
-      <button className="customize-home-button" type="button" onClick={() => { setWidgetDraft(widgets); setCustomizing((value) => !value); }}><SlidersHorizontal size={17} /> Personalizar Inicio</button>
-      {customizing && <HomeWidgetEditor selected={widgetDraft} onToggle={toggleWidget} onSave={() => { onSaveSettings({ ...data.settings, homeWidgets: widgetDraft, updatedAt: new Date().toISOString() }); setCustomizing(false); }} />}
-      {show("balance") && <section className="hero-card">
+  const cards:Record<HomeWidgetId,ReactNode>={balance: show("balance") && <section className="hero-card">
         <div className="hero-topline">
           <span>Disponible hasta hoy</span>
           <span className={`status-pill ${current.resultCents >= 0 ? "positive" : "negative"}`}>
@@ -806,13 +843,12 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
           <div><ArrowUpRight size={17} /><span>Gastos<small>{formatMoney(current.expenseCents)}</small></span></div>
           <div><PiggyBank size={17} /><span>Apartado<small>{formatMoney(current.savingCents)}</small></span></div>
         </div>
-      </section>}
-
-      {show("spendable") && <SpendableCard data={data} month={month} today={todayInput()} />}
-      {show("quickEntry") && <QuickEntries settings={data.settings} onSelect={onQuickEntry} />}
-      {show("categoryBudgets") && <BudgetCards data={data} month={month} onInspect={onInspect} />}
-
-      {show("projection") && <section className={`projection-card ${projected.resultCents >= 0 ? "positive" : "negative"}`}>
+        <div className="summary-lines"><span>Salidas pendientes <b>{formatMoney(pendingOutCents)}</b></span><span>Libre para gastar <b>{formatMoney(free.availableCents)}</b></span><span>Cierre estimado <b>{formatMoney(projected.resultCents)}</b></span></div>
+      </section>,
+spendable: show("spendable") && <SpendableCard data={data} month={month} today={todayInput()} />,
+quickEntry: show("quickEntry") && <QuickEntries settings={data.settings} onSelect={onQuickEntry} />,
+categoryBudgets: show("categoryBudgets") && <BudgetCards data={data} month={month} onInspect={onInspect} />,
+projection: show("projection") && <section className={`projection-card ${projected.resultCents >= 0 ? "positive" : "negative"}`}>
         <div>
           <span className="eyebrow">Previsión de cierre</span>
           <h2>Así terminaría {monthLabel(month, "short").toLowerCase()}</h2>
@@ -824,18 +860,8 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
           <span>Gastos <b>{formatMoney(projected.expenseCents)}</b></span>
           <span>Ahorro <b>{formatMoney(projected.savingCents)}</b></span>
         </div>
-      </section>}
-
-      {monthlyMovements.length === 0 && (
-        <section className="empty-card">
-          <div className="empty-icon"><ReceiptText size={27} /></div>
-          <h2>Empieza por el primer movimiento</h2>
-          <p>Añade un ingreso, un gasto o una cantidad que quieras separar para ahorrar.</p>
-          <button className="primary-button" onClick={onAdd}><Plus size={18} /> Añadir movimiento</button>
-        </section>
-      )}
-
-      {show("fundingGoals") && plans.length > 0 && <section className="section-card funding-goals-card">
+      </section>,
+fundingGoals: show("fundingGoals") && plans.length > 0 && <section className="section-card funding-goals-card">
         <div className="section-heading"><div><span className="eyebrow">Ahorro anticipado</span><h2>Próximos gastos fraccionados</h2></div></div>
         <div className="funding-goal-list">
           {plans.slice(0, 4).map((plan) => <button key={plan.target.id} className="funding-goal-row" onClick={() => onEdit(plan.target)}>
@@ -844,9 +870,8 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
             <b>{Math.round(plan.progress)}%</b>
           </button>)}
         </div>
-      </section>}
-
-      {show("progress") && monthlyMovements.length > 0 && <section className="section-card progress-card">
+      </section>,
+progress: show("progress") && monthlyMovements.length > 0 && <section className="section-card progress-card">
             <div className="section-heading">
               <div><span className="eyebrow">Límites del mes</span><h2>Tu ritmo de gasto</h2></div>
               <button className="text-button" onClick={onOpenAnalysis}>Ver análisis <ChevronRight size={16} /></button>
@@ -856,9 +881,8 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
             {forecasts.length > 0 && (
               <div className="forecast-note"><CalendarDays size={17} /><span>Tienes {forecasts.length} previsión{forecasts.length === 1 ? "" : "es"}: {formatMoney(pendingOutCents)} de salida todavía pendiente.</span></div>
             )}
-      </section>}
-
-      {show("forecasts") && forecasts.length > 0 && (
+      </section>,
+forecasts: show("forecasts") && forecasts.length > 0 && (
             <section className="section-card forecast-card">
               <button className="forecast-toggle" type="button" aria-expanded={forecastsOpen} onClick={() => setOpenForecastMonth(forecastsOpen ? null : month)}>
                 <div><span className="eyebrow">Planificación</span><h2>Previsiones del mes</h2></div>
@@ -871,9 +895,8 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
                 </div>
               )}
             </section>
-      )}
-
-      {show("recent") && monthlyMovements.length > 0 && <section className="section-card">
+      ),
+recent: show("recent") && monthlyMovements.length > 0 && <section className="section-card">
             <div className="section-heading">
               <div><span className="eyebrow">Actividad</span><h2>Últimos movimientos</h2></div>
               <button className="text-button" onClick={onOpenMovements}>Ver todos <ChevronRight size={16} /></button>
@@ -881,21 +904,41 @@ function HomeView({ data, month, onMonthChange, onAdd, onEdit, onOpenMovements, 
             <div className="movement-list compact">
               {monthlyMovements.slice(0, 4).map((movement) => <MovementRow key={movement.id} movement={movement} movements={data.movements} categories={data.categories} onClick={() => onEdit(movement)} />)}
             </div>
-      </section>}
-
-      {show("categoryChart") && <section className="section-card chart-card home-chart-card">
+      </section>,
+categoryChart: show("categoryChart") && <section className="section-card chart-card home-chart-card">
         <div className="section-heading"><div><span className="eyebrow">Gráfico del mes</span><h2>Gastos por categoría</h2></div><button className="text-button" onClick={onOpenAnalysis}>Ver análisis <ChevronRight size={16} /></button></div>
         {monthCategories.length === 0 ? <ChartEmpty /> : <div className="donut-wrap">
-          <div className="donut-chart">{mounted && <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={monthCategories} dataKey="value" innerRadius={54} outerRadius={76} paddingAngle={2} stroke="none">{monthCategories.map((item) => <Cell key={item.id} fill={item.color} />)}</Pie><Tooltip formatter={(value) => formatMoney(Number(value))} /></PieChart></ResponsiveContainer>}<div className="donut-center"><span>Total</span><strong>{formatMoney(current.expenseCents)}</strong></div></div>
+          <div className="donut-chart">{mounted && <Chart variant={889} rows={monthCategories} />}<div className="donut-center"><span>Total</span><strong>{formatMoney(current.expenseCents)}</strong></div></div>
           <div className="legend-list">{monthCategories.slice(0, 5).map((item) => <div key={item.id}><i style={{ background: item.color }} /><span>{item.name}</span><strong>{current.expenseCents > 0 ? Math.round((item.value / current.expenseCents) * 100) : 0}%</strong></div>)}</div>
         </div>}
-      </section>}
-
-      {show("annualChart") && <section className="section-card chart-card home-chart-card">
+      </section>,
+annualChart: show("annualChart") && <section className="section-card chart-card home-chart-card">
         <div className="section-heading"><div><span className="eyebrow">Gráfico anual</span><h2>Evolución acumulada</h2></div><button className="text-button" onClick={onOpenAnalysis}>Ver análisis <ChevronRight size={16} /></button></div>
-        {cumulative.every((item) => item.ingresosAcumulados === 0 && item.gastosAcumulados === 0) ? <ChartEmpty /> : mounted && <ResponsiveContainer width="100%" height={220}><LineChart data={cumulative} margin={{ top: 8, right: 7, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 9 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Line type="monotone" dataKey="ingresosAcumulados" name="Ingresos" stroke="#129775" strokeWidth={2.3} dot={false} /><Line type="monotone" dataKey="gastosAcumulados" name="Gastos" stroke="#ef6c67" strokeWidth={2.3} dot={false} /><Line type="monotone" dataKey="disponibleAcumulado" name="Disponible" stroke="#5977cf" strokeWidth={2.6} dot={false} /></LineChart></ResponsiveContainer>}
+        {cumulative.every((item) => item.ingresosAcumulados === 0 && item.gastosAcumulados === 0) ? <ChartEmpty /> : mounted && <Chart variant={896} rows={cumulative} />}
         <div className="chart-key"><span><i className="income" />Ingresos</span><span><i className="expense" />Gastos</span><span><i className="saving" />Disponible</span></div>
-      </section>}
+      </section>};
+  function fold(id:string){change({folded:prefs.folded.includes(id)?prefs.folded.filter(k=>k!==id):[...prefs.folded,id]})}
+  return (
+    <div className="view-stack">
+      <MonthSwitcher month={month} onChange={onMonthChange} picker />
+      <button className="customize-home-button" type="button" onClick={() => { setWidgetDraft(widgets); setCustomizing((value) => !value); }}><SlidersHorizontal size={17} /> Personalizar Inicio</button>
+      {customizing && <HomeWidgetEditor selected={widgetDraft} reorder={setWidgetDraft} onToggle={toggleWidget} onSave={() => { onSaveSettings({ ...data.settings, homeWidgets: widgetDraft, updatedAt: new Date().toISOString() }); setCustomizing(false); }} />}
+      {widgets.map(id=>{
+        const title=homeWidgetCatalog.find(w=>w.id===id)?.label;
+        if(!cards[id] || (id==="categoryBudgets" && !data.settings.categoryBudgets?.some(b=>b.startMonth<=month)))return null;
+        const folded=prefs.folded.includes(id);
+        return <div key={id} className="home-unit">
+        {id!=="forecasts"&&<button className="fold" aria-expanded={!folded} aria-label={(folded?"Mostrar ":"Plegar ")+title} onClick={()=>fold(id)}>{folded&&title}<ChevronDown size={17}/></button>}
+        {!folded&&cards[id]}</div>
+      })}
+      {monthlyMovements.length === 0 && (
+        <section className="empty-card">
+          <div className="empty-icon"><ReceiptText size={27} /></div>
+          <h2>Empieza por el primer movimiento</h2>
+          <p>Añade un ingreso, un gasto o una cantidad que quieras separar para ahorrar.</p>
+          <button className="primary-button" onClick={onAdd}><Plus size={18} /> Añadir movimiento</button>
+        </section>
+      )}
 
       <section className={`close-card ${closing ? "closed" : ""}`}>
         <div className="close-icon">{closing ? <Check size={22} /> : <CalendarDays size={22} />}</div>
@@ -926,11 +969,16 @@ const homeWidgetCatalog: Array<{ id: HomeWidgetId; label: string; description: s
   { id: "annualChart", label: "Gráfico anual", description: "Evolución acumulada del año" },
 ];
 
-function HomeWidgetEditor({ selected, onToggle, onSave }: {
+function HomeWidgetEditor({ selected, reorder, onToggle, onSave }: {
+  reorder:(items:HomeWidgetId[])=>void;
   selected: HomeWidgetId[];
   onToggle: (widget: HomeWidgetId) => void;
   onSave: () => void;
 }) {
+  function move(id:HomeWidgetId,target:number){
+    if(target<0||target>=selected.length)return;
+    const items=selected.filter(x=>x!==id);items.splice(target,0,id);reorder(items)
+  }
   const ordered = [
     ...selected.map((id) => homeWidgetCatalog.find((item) => item.id === id)).filter(Boolean),
     ...homeWidgetCatalog.filter((item) => !selected.includes(item.id)),
@@ -939,8 +987,11 @@ function HomeWidgetEditor({ selected, onToggle, onSave }: {
     <div className="section-heading"><div><span className="eyebrow">Tu portada</span><h2>Elige qué quieres ver</h2></div><span className="forecast-count">{selected.length}</span></div>
     <div className="widget-option-list">{ordered.map((widget) => {
       const active = selected.includes(widget.id);
-      return <div className={`widget-option ${active ? "active" : ""}`} key={widget.id}>
+      return <div className={`widget-option ${active ? "active" : ""}`} data-widget={widget.id} key={widget.id}>
         <button type="button" className="widget-toggle" onClick={() => onToggle(widget.id)} aria-pressed={active}><span><strong>{widget.label}</strong><small>{widget.description}</small></span><i>{active ? <Check size={15} /> : <Plus size={15} />}</i></button>
+        {active&&<div className="ordering"><button aria-label={"Subir "+widget.label} disabled={selected[0]===widget.id} onClick={()=>move(widget.id,selected.indexOf(widget.id)-1)}>↑</button>
+        <span style={{touchAction:"none"}} onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)} onPointerUp={e=>{const target=document.elementFromPoint(e.clientX,e.clientY)?.closest<HTMLElement>("[data-widget]")?.dataset.widget; if(target)move(widget.id,selected.indexOf(target as HomeWidgetId))}}>⠿ Arrastrar</span>
+        <button aria-label={"Bajar "+widget.label} disabled={selected.at(-1)===widget.id} onClick={()=>move(widget.id,selected.indexOf(widget.id)+1)}>↓</button></div>}
       </div>;
     })}</div>
     <button className="primary-button full" type="button" onClick={onSave}>Guardar mi Inicio</button>
@@ -962,6 +1013,7 @@ function ForecastRow({ item, categories, onClick }: {
   categories: Category[];
   onClick: () => void;
 }) {
+  const formatMoney=useMoney();
   const category = categories.find((entry) => entry.id === item.forecast.categoryId);
   const appliedLabel = item.forecast.kind === "expense" ? "Gastado" : item.forecast.kind === "income" ? "Cobrado" : "Apartado";
   const remainingLabel = item.forecast.kind === "income" ? "Por cobrar" : item.forecast.kind === "saving" ? "Por apartar" : "Queda";
@@ -979,7 +1031,9 @@ function ForecastRow({ item, categories, onClick }: {
   );
 }
 
-function MovementsView({ data, month, onMonthChange, onAdd, onEdit }: {
+function MovementsView({ data, month, onMonthChange, onAdd, onEdit, onCopy, apply }: {
+  onCopy:(m:Movement)=>void;
+  apply:(next:AppData,label:string)=>Promise<void>;
   data: AppData;
   month: string;
   onMonthChange: (month: string) => void;
@@ -988,19 +1042,42 @@ function MovementsView({ data, month, onMonthChange, onAdd, onEdit }: {
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "expense" | "income" | "saving" | "planned">("all");
-  const [grouping, setGrouping] = useState<"date" | "category">("date");
+  const formatMoney=useMoney();
+  const {prefs,change}=useContext(Experience);
+  const grouping=prefs.grouping;
+  const setGrouping=(value:"date"|"category")=>change({grouping:value});
+  const [sort,setSort]=useState("date");
+  const [picked,pick]=useState<string[]|null>(null);
+  const [amount,updateAmount]=useState("");
+  const [target,setTarget]=useState(moveMonth(month,1));
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  function toggle(id:string){pick(prev=>prev?.includes(id)?prev.filter(k=>k!==id):[...prev??[],id])}
   const visible = movementsForMonth(data.movements, month).filter((movement) => {
     const category = data.categories.find((item) => item.id === movement.categoryId);
     const matchesText = `${movement.concept} ${category?.name ?? ""}`.toLowerCase().includes(query.toLowerCase());
     const matchesFilter = filter === "all" || (filter === "planned" ? movement.status === "planned" : movement.kind === filter);
     return matchesText && matchesFilter;
   });
+  const ids=visible.filter(m=>picked?.includes(m.id)).map(m=>m.id);
+  async function perform(action:"delete"|"amount"|"copy",chosen=ids){
+    try{
+      const next=selectedChanges(data,chosen,action,target,parseAmount(amount),new Date().toISOString());
+      const rows=visible.filter(m=>chosen.includes(m.id));
+      const title=action==="copy"?"Copiar como previsiones a "+monthLabel(target):action==="amount"?"Fijar "+formatMoney(parseAmount(amount))+" por movimiento":"Eliminar solo estas ocurrencias";
+      if(!window.confirm(title+" · "+rows.length+" movimientos ("+rows.filter(m=>m.status==="confirmed").length+" reales)\n"+rows.slice(0,8).map(m=>m.concept).join(", ")+(rows.length>8?"…":"")))return;
+      setBusy(true);await apply(next,title);pick(null);setError("");setTarget(moveMonth(month,1))
+    }catch(err){setError(err instanceof Error?err.message:"No se pudo guardar")}finally{setBusy(false)}
+  }
   const grouped = visible.reduce<Record<string, Movement[]>>((groups, movement) => {
     const groupKey = grouping === "date" ? movement.date : movement.categoryId;
     (groups[groupKey] ??= []).push(movement);
     return groups;
   }, {});
+  for(const rows of Object.values(grouped))rows.sort((a,b)=>sort==="amount"?movementDisplayAmountCents(data.movements,b)-movementDisplayAmountCents(data.movements,a):sort==="concept"?a.concept.localeCompare(b.concept,"es"):b.date.localeCompare(a.date));
   const groupedEntries = Object.entries(grouped).sort(([first], [second]) => {
+    if(sort==="amount")return grouped[second].reduce((n,m)=>n+movementDisplayAmountCents(data.movements,m),0)-grouped[first].reduce((n,m)=>n+movementDisplayAmountCents(data.movements,m),0);
+    if(sort==="concept")return grouped[first][0].concept.localeCompare(grouped[second][0].concept,"es");
     if (grouping === "date") return second.localeCompare(first);
     const firstName = data.categories.find((category) => category.id === first)?.name ?? "Sin categoría";
     const secondName = data.categories.find((category) => category.id === second)?.name ?? "Sin categoría";
@@ -1010,13 +1087,26 @@ function MovementsView({ data, month, onMonthChange, onAdd, onEdit }: {
   return (
     <div className="view-stack">
       <div className="page-intro"><span className="eyebrow">Registro manual</span><h1>Movimientos</h1><p>Todo lo que entra, sale o apartas para ahorrar.</p></div>
+      <div className="sticky-filters">
       <MonthSwitcher month={month} onChange={onMonthChange} picker />
       <label className="search-box"><Search size={18} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por concepto o categoría" /></label>
       <div className="filter-scroll">
         {([['all','Todos'],['expense','Gastos'],['income','Ingresos'],['saving','Ahorro'],['planned','Previstos']] as const).map(([value, label]) => (
-          <button key={value} className={filter === value ? "active" : ""} onClick={() => setFilter(value)}>{label}</button>
+          <button key={value} aria-pressed={filter===value} className={filter === value ? "active" : ""} onClick={() => setFilter(value)}>{label}</button>
         ))}
       </div>
+      </div>
+      <div className="action-line"><select aria-label="Ordenar por" value={sort} onChange={e=>setSort(e.target.value)}><option value="date">Fecha</option><option value="amount">Importe ↓</option><option value="concept">Concepto A–Z</option></select>
+      <button onClick={()=>pick(picked?null:[])}>{picked?"Cancelar":"Seleccionar"}</button>
+      <button onClick={()=>{const keys=groupedEntries.map(([k])=>month+grouping+k);change({folded:keys.every(k=>prefs.folded.includes(k))?prefs.folded.filter(k=>!keys.includes(k)):[...new Set([...prefs.folded,...keys])]})}}>{groupedEntries.every(([k])=>prefs.folded.includes(month+grouping+k))?"Expandir todo":"Plegar todo"}</button></div>
+      {picked&&<section className="section-card options"><strong>{ids.length} seleccionados visibles</strong>
+      <button className="secondary-button" onClick={()=>pick(ids.length===visible.length?[]:visible.map(m=>m.id))}>{ids.length===visible.length?"Desmarcar":"Seleccionar visibles"}</button>
+      <label className="field">Nuevo importe individual<input inputMode="decimal" value={amount} onChange={e=>updateAmount(e.target.value)}/></label>
+      <button disabled={busy||!ids.length||prefs.privacy} className="secondary-button" onClick={()=>void perform("amount")}>Cambiar importe</button>
+      <label className="field">Mes de destino<input type="month" value={target} onChange={e=>setTarget(e.target.value)}/></label>
+      <button disabled={busy||!ids.length} className="secondary-button" onClick={()=>void perform("copy")}>Copiar como previsiones</button>
+      <button disabled={busy||!ids.length} className="delete-button" onClick={()=>void perform("delete")}>Eliminar selección</button></section>}
+      {error&&<p role="alert" className="form-error">{error}</p>}
       <div className="movement-grouping">
         <span>Organizar por</span>
         <div role="group" aria-label="Organizar movimientos"><button type="button" className={grouping === "date" ? "active" : ""} onClick={() => setGrouping("date")}>Fecha</button><button type="button" className={grouping === "category" ? "active" : ""} onClick={() => setGrouping("category")}>Grupo</button></div>
@@ -1025,15 +1115,18 @@ function MovementsView({ data, month, onMonthChange, onAdd, onEdit }: {
         <section className="empty-card slim"><div className="empty-icon"><Search size={25} /></div><h2>No hay movimientos</h2><p>Cambia el filtro o añade un movimiento para {monthLabel(month).toLowerCase()}.</p><button className="primary-button" onClick={onAdd}><Plus size={18} /> Añadir</button></section>
       ) : (
         <div className="dated-list">
-          {groupedEntries.map(([groupKey, movements]) => (
+          {groupedEntries.map(([groupKey, movements]) => {const key=month+grouping+groupKey;const folded=prefs.folded.includes(key);return (
             <section key={groupKey}>
-              <h2>{grouping === "date" ? dayLabel(groupKey) : data.categories.find((category) => category.id === groupKey)?.name ?? "Sin categoría"}<span>{formatMoney(movements.reduce((sum, movement) => {
+              <h2><button className="group-head" aria-expanded={!folded} onClick={()=>change({folded:folded?prefs.folded.filter(x=>x!==key):[...prefs.folded,key]})}>{folded?"▸ ":"▾ "}{grouping === "date" ? dayLabel(groupKey) : data.categories.find((category) => category.id === groupKey)?.name ?? "Sin categoría"}<span>{formatMoney(movements.reduce((sum, movement) => {
                 const amountCents = movementDisplayAmountCents(data.movements, movement);
                 return sum + (movement.kind === "income" ? amountCents : -amountCents);
-              }, 0))}</span></h2>
-              <div className="movement-list">{movements.map((movement) => <MovementRow key={movement.id} movement={movement} movements={data.movements} categories={data.categories} onClick={() => onEdit(movement)} />)}</div>
+              }, 0))}</span></button></h2>
+              {!folded&&<div className="movement-list">{movements.map(m=>{
+                const row=<MovementRow movement={m} movements={data.movements} categories={data.categories} onClick={()=>picked?toggle(m.id):onEdit(m)}/>;
+                return picked?<div key={m.id} className="picked"><input aria-label={"Seleccionar "+m.concept} type="checkbox" checked={picked.includes(m.id)} onChange={()=>toggle(m.id)}/>{row}</div>:<RowActions key={m.id} label={m.concept} edit={()=>onEdit(m)} copy={()=>onCopy(m)} remove={()=>void perform("delete",[m.id])}>{row}</RowActions>
+              })}</div>}
             </section>
-          ))}
+          )})}
         </div>
       )}
     </div>
@@ -1041,6 +1134,7 @@ function MovementsView({ data, month, onMonthChange, onAdd, onEdit }: {
 }
 
 function MovementRow({ movement, movements, categories, onClick }: { movement: Movement; movements: Movement[]; categories: Category[]; onClick: () => void }) {
+  const formatMoney=useMoney();
   const category = categories.find((item) => item.id === movement.categoryId);
   const sign = movement.kind === "income" ? "+" : "−";
   const usage = movement.status === "planned" ? forecastUsage(movements, movement) : null;
@@ -1054,7 +1148,7 @@ function MovementRow({ movement, movements, categories, onClick }: { movement: M
       <span className="movement-icon" style={{ color: category?.color, backgroundColor: `${category?.color ?? "#8190a5"}18` }}><CategoryIcon category={category} /></span>
       <span className="movement-copy">
         <strong>{movement.concept}</strong>
-        <small>{category?.name ?? "Sin categoría"}{movement.status === "planned" && <em>Previsto</em>}</small>
+        <small>{category?.name ?? "Sin categoría"}<em data-kind={usage?"planned":movement.kind}>{usage?usage.remainingCents===0?"✓ Completada":usage.appliedCents?"◐ Parcial":"◷ Pendiente":movement.kind==="expense"?"✓ Pagado":movement.kind==="income"?"✓ Recibido":"✓ Apartado"}</em></small>
         {usage && usage.appliedCents > 0 && <small className="movement-forecast-detail">{appliedLabel} {formatMoney(usage.appliedCents)} · {usage.overrunCents > 0 ? `superada en ${formatMoney(usage.overrunCents)}` : `quedan ${formatMoney(usage.remainingCents)}`}</small>}
         {linkedForecast && <small className="movement-forecast-detail">{relationshipLabel} «{linkedForecast.concept}»</small>}
       </span>
@@ -1064,6 +1158,7 @@ function MovementRow({ movement, movements, categories, onClick }: { movement: M
 }
 
 function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data: AppData; month: string; onMonthChange: (month: string) => void; mounted: boolean; onInspect: (query: InsightQuery) => void }) {
+  const formatMoney=useMoney();
   const [period, setPeriod] = useState<AnalysisPeriod>("month");
   const [savingCut, setSavingCut] = useState(15);
   const snapshot = snapshotWithCarryover(data.movements, data.closings, month);
@@ -1074,10 +1169,10 @@ function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data
   const reducible = nonEssential.reduce((sum, item) => sum + item.value, 0);
   const opportunity = Math.round((reducible * savingCut) / 100);
   const year = Number(month.slice(0, 4));
-  const series = annualSeries(data.movements, year);
-  const projectionSeries = annualProjectionSeries(data.movements, data.closings, year);
-  const cumulativeSeries = annualCumulativeProjectionSeries(data.movements, data.closings, year);
-  const savingInsights = savingsAnalysis(data.movements, data.categories, month);
+  const series = useMemo(()=>annualSeries(data.movements, year),[data,year]);
+  const projectionSeries = useMemo(()=>annualProjectionSeries(data.movements, data.closings, year),[data,year]);
+  const cumulativeSeries = useMemo(()=>annualCumulativeProjectionSeries(data.movements, data.closings, year),[data,year]);
+  const savingInsights = useMemo(()=>savingsAnalysis(data.movements, data.categories, month),[data,month]);
   const finalCumulative = cumulativeSeries[cumulativeSeries.length - 1];
   const yearTotals = series.reduce((totals, item) => ({ income: totals.income + item.ingresos, expense: totals.expense + item.gastos, saving: totals.saving + item.ahorro, result: totals.result + item.resultado }), { income: 0, expense: 0, saving: 0, result: 0 });
   const yearProjectionTotals = projectionSeries.reduce(
@@ -1112,7 +1207,7 @@ function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data
           <BudgetCards data={data} month={month} onInspect={onInspect} />
           <section className="section-card chart-card">
             <div className="section-heading"><div><span className="eyebrow">Real + pendiente</span><h2>Cómo puede terminar el mes</h2></div></div>
-            {mounted && <ResponsiveContainer width="100%" height={220}><BarChart data={forecastComparison} margin={{ top: 8, right: 4, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Bar dataKey="real" name="Realizado" fill="#a8b1c1" radius={[5, 5, 0, 0]} /><Bar dataKey="cierre" name="Cierre estimado" fill="#5b6ee1" radius={[5, 5, 0, 0]} /></BarChart></ResponsiveContainer>}
+            {mounted && <Chart variant={1115} rows={forecastComparison} />}
             <div className="chart-key"><span><i className="actual" />Realizado</span><span><i className="forecast" />Cierre estimado</span></div>
           </section>
           <section className="section-card chart-card">
@@ -1121,7 +1216,7 @@ function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data
               <>
                 <div className="donut-wrap">
                   <div className="donut-chart">
-                    {mounted && <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={categories} dataKey="value" innerRadius={54} outerRadius={76} paddingAngle={2} stroke="none">{categories.map((item) => <Cell key={item.id} fill={item.color} />)}</Pie><Tooltip formatter={(value) => formatMoney(Number(value))} /></PieChart></ResponsiveContainer>}
+                    {mounted && <Chart variant={1124} rows={categories} />}
                     <div className="donut-center"><span>Total</span><strong>{formatMoney(snapshot.expenseCents)}</strong></div>
                   </div>
                   <div className="legend-list">{categories.slice(0, 5).map((item) => <div key={item.id}><i style={{ background: item.color }} /><span>{item.name}</span><strong>{snapshot.expenseCents > 0 ? Math.round((item.value / snapshot.expenseCents) * 100) : 0}%</strong></div>)}</div>
@@ -1147,20 +1242,20 @@ function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data
           <section className="section-card chart-card annual-chart">
             <div className="section-heading"><div><span className="eyebrow">Real + previsto</span><h2>Evolución acumulada del año</h2></div><span className={`chart-result ${finalCumulative.disponibleAcumulado >= 0 ? "positive" : "negative"}`}>Final {formatMoney(finalCumulative.disponibleAcumulado * 100)}</span></div>
             {cumulativeSeries.every((item) => item.ingresosAcumulados === 0 && item.gastosAcumulados === 0) ? <ChartEmpty /> : mounted && (
-              <ResponsiveContainer width="100%" height={255}><LineChart data={cumulativeSeries} margin={{ top: 10, right: 8, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Line type="monotone" dataKey="ingresosAcumulados" name="Ingresos acumulados" stroke="#129775" strokeWidth={2.5} dot={false} /><Line type="monotone" dataKey="gastosAcumulados" name="Gastos acumulados" stroke="#ef6c67" strokeWidth={2.5} dot={false} /><Line type="monotone" dataKey="disponibleAcumulado" name="Disponible acumulado" stroke="#5977cf" strokeWidth={2.8} dot={false} /></LineChart></ResponsiveContainer>
+              <Chart variant={1150} rows={cumulativeSeries} />
             )}
             <div className="chart-key"><span><i className="income" />Ingresos</span><span><i className="expense" />Gastos</span><span><i className="saving" />Disponible</span></div>
           </section>
           <section className="section-card chart-card annual-chart">
             <div className="section-heading"><div><span className="eyebrow">Plan anual</span><h2>Cierre estimado por mes</h2></div></div>
             {projectionSeries.every((item) => item.ingresosPrevistos === 0 && item.gastosPrevistos === 0 && item.ahorroPrevisto === 0) ? <ChartEmpty /> : mounted && (
-              <ResponsiveContainer width="100%" height={245}><LineChart data={projectionSeries} margin={{ top: 10, right: 8, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Line type="monotone" dataKey="ingresosPrevistos" name="Ingresos" stroke="#129775" strokeWidth={2.5} dot={false} /><Line type="monotone" dataKey="gastosPrevistos" name="Gastos" stroke="#ef6c67" strokeWidth={2.5} dot={false} /><Line type="monotone" dataKey="ahorroPrevisto" name="Ahorro" stroke="#5977cf" strokeWidth={2.5} dot={false} /></LineChart></ResponsiveContainer>
+              <Chart variant={1157} rows={projectionSeries} />
             )}
             <div className="chart-key"><span><i className="income" />Ingresos</span><span><i className="expense" />Gastos</span><span><i className="saving" />Ahorro</span></div>
           </section>
           <section className="section-card chart-card">
             <div className="section-heading"><div><span className="eyebrow">Real frente a plan</span><h2>Resultado mensual</h2></div></div>
-            {mounted && <ResponsiveContainer width="100%" height={220}><BarChart data={projectionSeries} margin={{ top: 8, right: 4, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Bar dataKey="resultado" name="Real" fill="#a8b1c1" radius={[5, 5, 0, 0]} /><Bar dataKey="resultadoPrevisto" name="Previsto" fill="#5b6ee1" radius={[5, 5, 0, 0]} /></BarChart></ResponsiveContainer>}
+            {mounted && <Chart variant={1163} rows={projectionSeries} />}
             <div className="chart-key"><span><i className="actual" />Realizado</span><span><i className="forecast" />Previsto</span></div>
           </section>
         </>
@@ -1172,6 +1267,7 @@ function AnalysisView({ data, month, onMonthChange, mounted, onInspect }: { data
 }
 
 function SavingsInsights({ analysis, month, onInspect }: { analysis: SavingsAnalysis; month: string; onInspect: (query: InsightQuery) => void }) {
+  const formatMoney=useMoney();
   const { actualSavings, forecastComparisons, categoryTrends, recurringDiscretionary, repeatedForecastOverruns, expenseAverages } = analysis;
 
   return (
@@ -1279,9 +1375,10 @@ function TwelveMonthPlanningView({ data, startMonth, onStartMonthChange, mounted
   onStartMonthChange: (month: string) => void;
   mounted: boolean;
 }) {
+  const formatMoney=useMoney();
   const [purchaseAmount, setPurchaseAmount] = useState("");
   const [purchaseMonth, setPurchaseMonth] = useState(() => moveMonth(startMonth, 2));
-  const projection = twelveMonthProjection(data.movements, data.closings, startMonth);
+  const projection = useMemo(()=>twelveMonthProjection(data.movements, data.closings, startMonth),[data,startMonth]);
   const selectedPurchaseMonth = projection.some((item) => item.key === purchaseMonth) ? purchaseMonth : projection[2].key;
   const purchaseCents = parseAmount(purchaseAmount);
   const simulation = simulatePurchase(projection, startMonth, selectedPurchaseMonth, purchaseCents);
@@ -1309,7 +1406,7 @@ function TwelveMonthPlanningView({ data, startMonth, onStartMonthChange, mounted
 
       <section className="section-card chart-card planning-chart">
         <div className="section-heading"><div><span className="eyebrow">Visión de tesorería</span><h2>Saldo estimado mes a mes</h2></div><span className={`chart-result ${lowestMonth.endingBalanceCents >= 0 ? "positive" : "negative"}`}>Mínimo {lowestMonth.name}</span></div>
-        {mounted && <ResponsiveContainer width="100%" height={245}><LineChart data={chartData} margin={{ top: 12, right: 9, left: 0, bottom: 0 }}><CartesianGrid stroke="#e9edf3" vertical={false} /><XAxis dataKey="name" tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><YAxis width={82} tickFormatter={(value) => formatAmount(Number(value) * 100)} tick={{ fill: "#778197", fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => formatMoney(Number(value) * 100)} contentStyle={{ borderRadius: 14, border: "1px solid #e1e6ee" }} /><Line type="monotone" dataKey="saldo" name="Saldo estimado" stroke="#5977cf" strokeWidth={2.8} dot={{ r: 3, fill: "#5977cf" }} />{simulation && <Line type="monotone" dataKey="conCompra" name="Con la compra" stroke="#ef6c67" strokeWidth={2.5} strokeDasharray="5 4" dot={false} />}</LineChart></ResponsiveContainer>}
+        {mounted && <Chart variant={1312} rows={chartData} simulation={!!simulation}/>}
         <div className="chart-key"><span><i className="forecast" />Saldo estimado</span>{simulation && <span><i className="expense" />Con la compra</span>}</div>
       </section>
 
@@ -1371,7 +1468,7 @@ function AmountInput({ value, onValueChange, autoFocus = false }: {
       autoFocus={autoFocus}
       value={value}
       onChange={(event) => onValueChange(event.target.value)}
-      onBlur={() => { if (value.trim()) onValueChange(formatAmount(parseAmount(value))); }}
+      onBlur={() => { if (value.trim() && !(autoFocus && /[+-]\s*$/.test(value))) onValueChange(formatAmount(autoFocus ? calculateEntry(value) : parseAmount(value))); }}
       placeholder="0,00"
     />
   );
@@ -1480,14 +1577,15 @@ function SettingsView({ data, cloud, onSave, onClear, onCloudConnect, onCloudVer
   );
 }
 
-function MovementSheet({ movement, categories, movements, closings, selectedMonth, onClose, onSave, onCopy, onCreateFundingPlan, onDelete, onBulk, settings, quickTemplate, onFavorite }: {
+function MovementSheet({ copyMode, movement, categories, movements, closings, selectedMonth, onClose, onSave, onCopy, onCreateFundingPlan, onDelete, onBulk, settings, quickTemplate, onFavorite }: {
+  copyMode:boolean;
   movement: Movement | null;
   categories: Category[];
   movements: Movement[];
   closings: MonthlyClose[];
   selectedMonth: string;
   onClose: () => void;
-  onSave: (movement: Movement, scope?: "one" | "future", repeatInterval?: number) => Promise<void>;
+  onSave: (movement: Movement, scope?: "one" | "future", repeatInterval?: number, again?:boolean) => Promise<void>;
   onCopy: (movements: Movement[]) => Promise<void>;
   onCreateFundingPlan: (movements: Movement[]) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -1496,6 +1594,8 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
   quickTemplate?: QuickTemplate;
   onFavorite: (template: QuickTemplate) => Promise<void>;
 }) {
+  const formatMoney=useMoney();
+  const [manualCategory,setManualCategory]=useState(false);
   const initialKind = movement?.kind ?? quickTemplate?.kind ?? "expense";
   const initialDate = movement?.date ?? dateInputForMonth(selectedMonth);
   const initialCategoryId = movement?.categoryId ?? quickTemplate?.categoryId ?? categories.find((category) => category.kind === initialKind)?.id ?? "";
@@ -1507,7 +1607,7 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
   const [planned, setPlanned] = useState(movement?.status === "planned");
   const [forecastId, setForecastId] = useState(movement?.forecastId ?? "");
   const [notes, setNotes] = useState(movement?.notes ?? "");
-  const [copyOpen, setCopyOpen] = useState(false);
+  const [copyOpen, setCopyOpen] = useState(copyMode);
   const [copyYear, setCopyYear] = useState(Number(moveMonth(initialDate.slice(0, 7), 1).slice(0, 4)));
   const [copyMonths, setCopyMonths] = useState<string[]>([]);
   const [fractionExpense, setFractionExpense] = useState(false);
@@ -1529,7 +1629,7 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
   const copyYearMonths = Array.from({ length: 12 }, (_, index) => `${copyYear}-${String(index + 1).padStart(2, "0")}`);
   const linkedForecast = availableForecasts.find((item) => item.id === forecastId);
   const isFundingTarget = movement?.fundingRole === "target" && Boolean(movement.fundingPlanId);
-  const fractionAmountCents = parseAmount(amount);
+  const fractionAmountCents = calculateEntry(amount);
   const estimatedInstallmentCents = installments > 0 ? Math.ceil(fractionAmountCents / installments) : 0;
   const firstContributionMonth = date ? moveMonth(date.slice(0, 7), -installments) : selectedMonth;
 
@@ -1546,8 +1646,8 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
     try { await action(); } catch (e) { if (rethrow) throw e; setError(e instanceof Error ? e.message : "No se pudo guardar. Tus datos anteriores siguen intactos."); } finally { setSaving(false); }
   }
 
-  async function submit(statusOverride?: "confirmed") {
-    const amountCents = parseAmount(amount);
+  async function submit(statusOverride?: "confirmed", again=false) {
+    const amountCents = calculateEntry(amount);
     if (!concept.trim() || concept.trim().length > 160 || amountCents <= 0 || amountCents > 2147483647 || !date || !categoryId) {
       setError("Completa el importe, el concepto, la fecha y la categoría.");
       return;
@@ -1573,7 +1673,7 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
       notes: notes.trim(),
       createdAt: movement?.createdAt ?? now,
       updatedAt: movement ? now : now,
-    }, editScope, repeatInterval));
+    }, editScope, repeatInterval,again));
   }
 
   async function createFundingPlan(amountCents: number) {
@@ -1619,7 +1719,7 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
   }
 
   function createCopies() {
-    const amountCents = parseAmount(amount);
+    const amountCents = calculateEntry(amount);
     const targetMonths = copyMonths.filter((targetMonth) => targetMonth !== sourceMonth);
     if (!movement || !concept.trim() || amountCents <= 0 || !date || !categoryId) {
       setError("Completa el importe, el concepto, la fecha y la categoría antes de copiar.");
@@ -1676,7 +1776,8 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
           {([['expense','Gasto'],['income','Ingreso'],['saving','Ahorro']] as const).map(([value, label]) => <button key={value} className={kind === value ? "active" : ""} onClick={() => selectKind(value)} disabled={lockedForecast}>{label}</button>)}
         </div>
         <label className="amount-field"><span>Importe</span><div><AmountInput autoFocus value={amount} onValueChange={setAmount} /><b>€</b></div></label>
-        <label className="field"><span>Concepto</span><input value={concept} onChange={(event) => setConcept(event.target.value)} placeholder={kind === "expense" ? "Ej. Supermercado" : kind === "income" ? "Ej. Nómina" : "Ej. Fondo de emergencia"} /></label>
+        <div className="calculator"><button aria-label="Sumar" onMouseDown={e=>e.preventDefault()} onClick={()=>{setAmount(amount+" + ");document.querySelector<HTMLInputElement>(".amount-field input")?.focus()}}>＋</button><button aria-label="Restar" onMouseDown={e=>e.preventDefault()} onClick={()=>{setAmount(amount+" - ");document.querySelector<HTMLInputElement>(".amount-field input")?.focus()}}>−</button><span>{/[+-]/.test(amount)?formatMoney(calculateEntry(amount)):"Calculadora"}</span></div>
+        <label className="field"><span>Concepto</span><input value={concept} onChange={(event) => {const value=event.target.value;setConcept(value);if(!movement&&!manualCategory){const match=movements.filter(m=>m.kind===kind&&conceptKey(m.concept)===conceptKey(value)).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0];if(match)setCategoryId(match.categoryId)}}} placeholder={kind === "expense" ? "Ej. Supermercado" : kind === "income" ? "Ej. Nómina" : "Ej. Fondo de emergencia"} /></label>
         {!movement && suggestions.length > 0 && <div className="concept-suggestions" aria-label="Conceptos recientes">{suggestions.map((m) => <button className="quiet-button" key={m.id} onClick={() => { setConcept(m.concept); setCategoryId(m.categoryId); if (!amount.trim()) setAmount(formatAmount(m.amountCents)); setForecastId(""); }}>{m.concept}</button>)}</div>}
         <div className="field-pair movement-date-category">
           <label className="field movement-date-field">
@@ -1687,17 +1788,9 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
               <input className="movement-native-date" type="date" aria-label="Fecha" value={date} onChange={(event) => { if (series && event.target.value.slice(0, 7) !== initialDate.slice(0, 7)) { setError("Para mover esta ocurrencia a otro mes, omítela y crea una copia en el mes de destino."); return; } setDate(event.target.value); setForecastId(""); }} disabled={lockedForecast} />
             </div>
           </label>
-          <label className="field"><span>Categoría</span><select value={categoryId} onChange={(event) => setCategoryId(event.target.value)}>{availableCategories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+          <label className="field"><span>Categoría</span><select value={categoryId} onChange={(event) => {setManualCategory(true);setCategoryId(event.target.value)}}>{availableCategories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
         </div>
         <label className="toggle-row"><span><strong>Es una previsión</strong><small>Aún no se ha producido</small></span><input type="checkbox" checked={planned} onChange={(event) => { setPlanned(event.target.checked); if (event.target.checked) setForecastId(""); }} disabled={lockedForecast} /><i /></label>
-        {series ? <div className="recurrence-panel"><strong>Serie: {series.concept}</strong><label className="field"><span>Aplicar estos cambios</span><select value={editScope} onChange={(e) => setEditScope(e.target.value as "one" | "future")}><option value="one">Solo este movimiento</option><option value="future">Este y las previsiones siguientes</option></select></label><small>Las siguientes cambian concepto, importe y categoría. No se modifican meses cerrados ni previsiones ya consumidas.</small></div> : !fractionExpense && !movement?.fundingPlanId && <div className="recurrence-panel"><label className="field"><span>Repetir como previsión</span><select value={[0, 1, 3, 12].includes(repeatInterval) ? repeatInterval : "custom"} onChange={(e) => setRepeatInterval(e.target.value === "custom" ? 2 : Number(e.target.value))}><option value={0}>No repetir</option><option value={1}>Cada mes</option><option value={3}>Cada trimestre</option><option value={12}>Cada año</option><option value="custom">Otro intervalo</option></select></label>{![0, 1, 3, 12].includes(repeatInterval) && <label className="field"><span>Cada cuántos meses</span><input type="number" inputMode="numeric" min={1} max={120} value={repeatInterval} onChange={(e) => setRepeatInterval(Math.min(120, Math.max(1, Number(e.target.value) || 1)))} /></label>}{repeatInterval > 0 && <small>Las próximas ocurrencias se crean como previsiones, nunca como gastos ya pagados.</small>}</div>}
-        {kind === "expense" && movement === null && <label className="toggle-row funding-toggle"><span><strong>Ahorrar este gasto poco a poco</strong><small>Crea aportaciones mensuales antes de pagarlo</small></span><input type="checkbox" checked={fractionExpense} onChange={(event) => { setFractionExpense(event.target.checked); if (event.target.checked) { setPlanned(true); setForecastId(""); } }} /><i /></label>}
-        {fractionExpense && movement === null && <div className="fraction-panel">
-          <div className="fraction-heading"><span className="funding-goal-icon"><PiggyBank size={19} /></span><div><strong>Plan de ahorro para este gasto</strong><small>Las aportaciones terminan el mes anterior al pago.</small></div></div>
-          <label className="field"><span>Número de mensualidades</span><input type="number" inputMode="numeric" min="2" max="120" value={installments} onChange={(event) => setInstallments(Math.max(2, Math.min(120, Number(event.target.value) || 2)))} /></label>
-          <div className="fraction-summary"><span>Aportación aproximada<strong>{formatMoney(estimatedInstallmentCents)} al mes</strong></span><span>Primera aportación<strong>{monthLabel(firstContributionMonth, "short")}</strong></span></div>
-        </div>}
-        {isFundingTarget && <div className="funding-plan-note"><Target size={18} /><span>Este gasto está fraccionado en <strong>{movement?.fundingInstallments ?? 0} mensualidades</strong>. Las aportaciones asociadas aparecen como previsiones de ahorro.</span></div>}
         {!planned && suggestedForecasts.length > 0 && <div className="forecast-suggestions"><small>Previsiones relacionadas · elige si quieres descontarlo</small>{suggestedForecasts.map((m) => <button className={`secondary-button ${forecastId === m.id ? "selected" : ""}`} key={m.id} onClick={() => setForecastId(forecastId === m.id ? "" : m.id)}>{m.concept} · {formatMoney(forecastUsage(movements, m).remainingCents)} pendientes</button>)}</div>}
         {!planned && availableForecasts.length > 0 && (
           <label className="field forecast-link-field">
@@ -1712,12 +1805,17 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
             <small>El importe real consumirá la previsión; si la supera, el exceso seguirá contando.</small>
           </label>
         )}
-        <label className="field"><span>Nota <em>opcional</em></span><textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Añade un detalle si te ayuda" rows={2} /></label>
         {lockedForecast && <p className="forecast-lock-note">Esta previsión ya tiene {formatMoney(currentUsage?.appliedCents ?? 0)} aplicado. Puedes ajustar su importe, pero no convertirla ni moverla de mes.</p>}
-        {error && <p className="form-error">{error}</p>}
-        <button className="primary-button full large" disabled={saving} onClick={() => void submit()}>{movement ? <Pencil size={18} /> : fractionExpense ? <PiggyBank size={18} /> : <Plus size={18} />}{saving ? "Guardando…" : movement ? "Guardar cambios" : fractionExpense ? `Crear plan de ${installments} meses` : "Añadir movimiento"}</button>
-        <button className="secondary-button full" disabled={saving || !concept.trim() || parseAmount(amount) <= 0} onClick={() => void runAction(() => onFavorite({ id: crypto.randomUUID(), concept: concept.trim(), amountCents: parseAmount(amount), categoryId, kind }))}><Sparkles size={17} /> Guardar como favorito</button>
-        {movement?.status === "planned" && <button className="secondary-button full convert-button" onClick={() => void submit("confirmed")} disabled={lockedForecast || saving}><Check size={17} /> Convertir en {kind === "expense" ? "gasto" : kind === "income" ? "ingreso" : "ahorro"} real</button>}
+        <details className="advanced" open={copyMode||undefined}><summary>Opciones avanzadas</summary>        {series ? <div className="recurrence-panel"><strong>Serie: {series.concept}</strong><label className="field"><span>Aplicar estos cambios</span><select value={editScope} onChange={(e) => setEditScope(e.target.value as "one" | "future")}><option value="one">Solo este movimiento</option><option value="future">Este y las previsiones siguientes</option></select></label><small>Las siguientes cambian concepto, importe y categoría. No se modifican meses cerrados ni previsiones ya consumidas.</small></div> : !fractionExpense && !movement?.fundingPlanId && <div className="recurrence-panel"><label className="field"><span>Repetir como previsión</span><select value={[0, 1, 3, 12].includes(repeatInterval) ? repeatInterval : "custom"} onChange={(e) => setRepeatInterval(e.target.value === "custom" ? 2 : Number(e.target.value))}><option value={0}>No repetir</option><option value={1}>Cada mes</option><option value={3}>Cada trimestre</option><option value={12}>Cada año</option><option value="custom">Otro intervalo</option></select></label>{![0, 1, 3, 12].includes(repeatInterval) && <label className="field"><span>Cada cuántos meses</span><input type="number" inputMode="numeric" min={1} max={120} value={repeatInterval} onChange={(e) => setRepeatInterval(Math.min(120, Math.max(1, Number(e.target.value) || 1)))} /></label>}{repeatInterval > 0 && <small>Las próximas ocurrencias se crean como previsiones, nunca como gastos ya pagados.</small>}</div>}
+        {kind === "expense" && movement === null && <label className="toggle-row funding-toggle"><span><strong>Ahorrar este gasto poco a poco</strong><small>Crea aportaciones mensuales antes de pagarlo</small></span><input type="checkbox" checked={fractionExpense} onChange={(event) => { setFractionExpense(event.target.checked); if (event.target.checked) { setPlanned(true); setForecastId(""); } }} /><i /></label>}
+        {fractionExpense && movement === null && <div className="fraction-panel">
+          <div className="fraction-heading"><span className="funding-goal-icon"><PiggyBank size={19} /></span><div><strong>Plan de ahorro para este gasto</strong><small>Las aportaciones terminan el mes anterior al pago.</small></div></div>
+          <label className="field"><span>Número de mensualidades</span><input type="number" inputMode="numeric" min="2" max="120" value={installments} onChange={(event) => setInstallments(Math.max(2, Math.min(120, Number(event.target.value) || 2)))} /></label>
+          <div className="fraction-summary"><span>Aportación aproximada<strong>{formatMoney(estimatedInstallmentCents)} al mes</strong></span><span>Primera aportación<strong>{monthLabel(firstContributionMonth, "short")}</strong></span></div>
+        </div>}
+        {isFundingTarget && <div className="funding-plan-note"><Target size={18} /><span>Este gasto está fraccionado en <strong>{movement?.fundingInstallments ?? 0} mensualidades</strong>. Las aportaciones asociadas aparecen como previsiones de ahorro.</span></div>}
+        <label className="field"><span>Nota <em>opcional</em></span><textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Añade un detalle si te ayuda" rows={2} /></label>
+        <button className="secondary-button full" disabled={saving || !concept.trim() || calculateEntry(amount) <= 0} onClick={() => void runAction(() => onFavorite({ id: crypto.randomUUID(), concept: concept.trim(), amountCents: calculateEntry(amount), categoryId, kind }))}><Sparkles size={17} /> Guardar como favorito</button>
         {movement && (
           <div className="copy-section">
             <button className="secondary-button full copy-toggle" type="button" aria-expanded={copyOpen} onClick={() => setCopyOpen((open) => !open)}><Copy size={17} /> Copiar a otros meses</button>
@@ -1739,8 +1837,12 @@ function MovementSheet({ movement, categories, movements, closings, selectedMont
             )}
           </div>
         )}
-        {movement && <ConceptBulkActions data={{ movements, categories, closings, settings }} movement={movement} month={selectedMonth} disabled={saving} onApply={(action, includeConfirmed, signature) => runAction(() => onBulk(movement, action, includeConfirmed, signature), true)} />}
-        {movement && <button className="delete-button" disabled={saving} onClick={() => void runAction(() => onDelete(movement.id))}><Trash2 size={17} /> {series ? "Omitir este movimiento de la serie" : "Eliminar movimiento"}</button>}
+        {movement && <ConceptBulkActions data={{ movements, categories, closings, settings }} movement={movement} month={selectedMonth} disabled={saving} onApply={(action, includeConfirmed, signature) => runAction(() => onBulk(movement, action, includeConfirmed, signature), true)} />}</details>
+        {error&&<p role="alert" className="form-error">{error}</p>}
+        {movement?.status === "planned" && <button className="secondary-button full convert-button" onClick={() => void submit("confirmed")} disabled={lockedForecast || saving}><Check size={17} /> Convertir en {kind === "expense" ? "gasto" : kind === "income" ? "ingreso" : "ahorro"} real</button>}
+        {movement && <button className="delete-button" disabled={saving} onClick={() => window.confirm("¿Eliminar este movimiento"+(isFundingTarget?" y sus aportaciones":"")+"?") && void runAction(() => onDelete(movement.id))}><Trash2 size={17} /> {series ? "Omitir este movimiento de la serie" : "Eliminar movimiento"}</button>}
+        <div className="save-strip">        <button className="primary-button full large" disabled={saving} onClick={() => void submit()}>{movement ? <Pencil size={18} /> : fractionExpense ? <PiggyBank size={18} /> : <Plus size={18} />}{saving ? "Guardando…" : movement ? "Guardar cambios" : fractionExpense ? `Crear plan de ${installments} meses` : "Añadir movimiento"}</button>
+        {!movement&&!fractionExpense&&<button className="secondary-button full" disabled={saving} onClick={()=>void submit(undefined,true)}>Guardar y añadir otro</button>}</div>
       </section>
     </div>
   );
@@ -1763,6 +1865,7 @@ function CloseMonthSheet({ month, movements, categories, closings, existing, onC
   onClose: () => void;
   onSave: (close: MonthlyClose, carryoverRequests?: ForecastCarryoverRequest[]) => void;
 }) {
+  const formatMoney=useMoney();
   const snapshot = existing?.snapshot ?? snapshotWithCarryover(movements, closings, month);
   const pending = forecastsForMonth(movements, month).filter((item) => item.remainingCents > 0);
   const pendingCents = pending.reduce((sum, item) => sum + item.remainingCents, 0);
